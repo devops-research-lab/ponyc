@@ -2,10 +2,12 @@
 #include "shortcircuit.h"
 #include "../expr/call.h"
 #include "../pass/traits.h"
+#include "../pkg/program.h"
 #include "../type/alias.h"
 #include "../type/typealias.h"
 #include "../type/cap.h"
 #include "../type/compattype.h"
+#include "../type/guard.h"
 #include "../type/lookup.h"
 #include "../type/reify.h"
 #include "../type/subtype.h"
@@ -873,637 +875,6 @@ bool verify_fun(pass_opt_t* opt, ast_t* ast)
   return true;
 }
 
-typedef struct guard_assume_t
-{
-  ast_t* a;
-  ast_t* b;
-  const struct guard_assume_t* prev;
-} guard_assume_t;
-
-static bool is_arrow_left_token(token_id id)
-{
-  switch(id)
-  {
-    case TK_THISTYPE:
-    case TK_ISO:
-    case TK_TRN:
-    case TK_REF:
-    case TK_VAL:
-    case TK_BOX:
-    case TK_TAG:
-    case TK_CAP_READ:
-    case TK_CAP_SEND:
-    case TK_CAP_SHARE:
-    case TK_CAP_ALIAS:
-    case TK_CAP_ANY:
-      return true;
-
-    default:
-      return false;
-  }
-}
-
-static bool guards_same_typeparamref(ast_t* a, ast_t* b)
-{
-  switch(typeparam_method_refs_compare(a, b))
-  {
-    case TYPEPARAM_MATCH_SAME:
-      // The root constraint may still reference a guard-narrowed class
-      // parameter, so the start capabilities are not compared. The recorded
-      // changes are compared, because two references with different changes
-      // can have different capabilities from the same start.
-      return (type_eph(a) == type_eph(b)) && cap_series_equal(a, b);
-
-    case TYPEPARAM_MATCH_DIFFERENT:
-      return false;
-
-    case TYPEPARAM_MATCH_NEITHER_METHOD:
-    {
-      ast_t* root_a = typeparam_root((ast_t*)ast_data(a));
-      ast_t* root_b = typeparam_root((ast_t*)ast_data(b));
-
-      // Compare raw capability and ephemerality without cap_aliasing:
-      // cap_aliasing collapses (box, !) to (box, NONE), which would conflate
-      // A! with A when A: Any box instantiates with Foo trn.
-      return (root_a != NULL) && (root_a == root_b) &&
-        (type_start_cap(a) == type_start_cap(b)) &&
-        (type_eph(a) == type_eph(b)) && cap_series_equal(a, b);
-    }
-  }
-
-  return false;
-}
-
-// Structural equality for open recursive-alias cycle detection. Unlike
-// type_assume_same, it matches a method's type parameter with the parameter
-// in the same position of the other method, and ignores the start
-// capability of two references to the same parameter.
-static bool guard_assume_ast_equal(ast_t* a, ast_t* b)
-{
-  if((a == NULL) || (b == NULL))
-    return a == b;
-
-  token_id id = ast_id(a);
-  if(id != ast_id(b))
-    return false;
-
-  switch(id)
-  {
-    case TK_NONE:
-      return true;
-
-    case TK_NOMINAL:
-    {
-      if((ast_data(a) == NULL) || (ast_data(a) != ast_data(b)))
-        return false;
-
-      if((type_cap(a) != type_cap(b)) || (type_eph(a) != type_eph(b)))
-        return false;
-
-      return guard_assume_ast_equal(ast_childidx(a, 2), ast_childidx(b, 2));
-    }
-
-    case TK_TYPEALIASREF:
-    {
-      if((ast_data(a) == NULL) || (ast_data(a) != ast_data(b)))
-        return false;
-
-      if((type_start_cap(a) != type_start_cap(b)) ||
-        (type_eph(a) != type_eph(b)))
-        return false;
-
-      return guard_assume_ast_equal(ast_childidx(a, 1), ast_childidx(b, 1));
-    }
-
-    case TK_TYPEPARAMREF:
-      return guards_same_typeparamref(a, b);
-
-    case TK_ARROW:
-      if(ast_checkflag(a, AST_FLAG_ARROW_EPH_VAL) !=
-        ast_checkflag(b, AST_FLAG_ARROW_EPH_VAL))
-        return false;
-      // fall-through
-    case TK_UNIONTYPE:
-    case TK_ISECTTYPE:
-    case TK_TUPLETYPE:
-    case TK_TYPEARGS:
-    {
-      if(ast_childcount(a) != ast_childcount(b))
-        return false;
-
-      ast_t* ca = ast_child(a);
-      ast_t* cb = ast_child(b);
-      while(ca != NULL)
-      {
-        if(!guard_assume_ast_equal(ca, cb))
-          return false;
-
-        ca = ast_sibling(ca);
-        cb = ast_sibling(cb);
-      }
-      return true;
-    }
-
-    default:
-      return is_arrow_left_token(id);
-  }
-}
-
-static bool open_alias_mentions_open_param(ast_t* node, ast_t* typeparams,
-  ast_t* typeargs)
-{
-  if(node == NULL)
-    return false;
-
-  if(ast_id(node) == TK_TYPEPARAMREF)
-  {
-    ast_t* root = typeparam_root((ast_t*)ast_data(node));
-    int idx = typeparam_root_index(typeparams, root);
-    if(idx >= 0)
-    {
-      ast_t* arg = ast_childidx(typeargs, (size_t)idx);
-      return (arg != NULL) && type_mentions_typeparam(arg);
-    }
-    return false;
-  }
-
-  for(ast_t* child = ast_child(node); child != NULL; child = ast_sibling(child))
-  {
-    if(open_alias_mentions_open_param(child, typeparams, typeargs))
-      return true;
-  }
-
-  return false;
-}
-
-typedef struct alias_visit_t
-{
-  ast_t* def;
-  const struct alias_visit_t* prev;
-} alias_visit_t;
-
-static bool alias_visit_contains(const alias_visit_t* visited, ast_t* def)
-{
-  for(const alias_visit_t* v = visited; v != NULL; v = v->prev)
-  {
-    if(v->def == def)
-      return true;
-  }
-
-  return false;
-}
-
-static bool open_alias_can_unfold_visited(ast_t* alias, bool in_eager_reify,
-  const alias_visit_t* visited);
-
-static bool type_has_unfold_blocked_alias(ast_t* node,
-  const alias_visit_t* visited)
-{
-  if(node == NULL)
-    return false;
-
-  if(ast_id(node) == TK_NOMINAL)
-    return false;
-
-  if(ast_id(node) == TK_TYPEALIASREF)
-    return !open_alias_can_unfold_visited(node, true, visited);
-
-  for(ast_t* child = ast_child(node); child != NULL; child = ast_sibling(child))
-  {
-    if(type_has_unfold_blocked_alias(child, visited))
-      return true;
-  }
-
-  return false;
-}
-
-static bool open_alias_has_param_modifier(ast_t* node, ast_t* typeparams,
-  ast_t* typeargs, bool in_eager_reify, const alias_visit_t* visited)
-{
-  if(node == NULL)
-    return false;
-
-  token_id id = ast_id(node);
-
-  if(id == TK_TYPEPARAMREF)
-  {
-    ast_t* root = typeparam_root((ast_t*)ast_data(node));
-    int idx = typeparam_root_index(typeparams, root);
-    if(idx >= 0)
-    {
-      ast_t* arg = ast_childidx(typeargs, (size_t)idx);
-      if((arg != NULL) && type_mentions_typeparam(arg))
-      {
-        if(ast_id(ast_childidx(node, 2)) != TK_NONE)
-          return true;
-
-        // Caller-supplied arg is strictly smaller than the enclosing alias, so
-        // reset visited to allow nested non-recursive uses like
-        // Maybe[Maybe[A]].
-        if(in_eager_reify && type_has_unfold_blocked_alias(arg, NULL))
-          return true;
-      }
-    }
-    return false;
-  }
-
-  if(id == TK_TYPEALIASREF)
-  {
-    if(open_alias_mentions_open_param(ast_childidx(node, 1), typeparams,
-      typeargs))
-    {
-      if(ast_id(ast_childidx(node, 3)) != TK_NONE)
-        return true;
-
-      if(in_eager_reify)
-      {
-        if(open_alias_has_param_modifier(ast_childidx(node, 1), typeparams,
-          typeargs, true, visited))
-          return true;
-
-        ast_t* r_node = reify(node, typeparams, typeargs, NULL, true);
-        if(r_node == NULL)
-          return true;
-
-        bool blocked = (ast_id(r_node) == TK_TYPEALIASREF) &&
-          !open_alias_can_unfold_visited(r_node, true, visited);
-        ast_free_unattached(r_node);
-        return blocked;
-      }
-    }
-  }
-
-  if((id == TK_ARROW) &&
-    open_alias_mentions_open_param(ast_child(node), typeparams, typeargs))
-    return true;
-
-  // reify eagerly unfolds nested aliases inside TK_ARROW (including tuples
-  // distributed by viewpoint_type) and TK_UNIONTYPE / TK_ISECTTYPE (via
-  // flatten_substituted), but not inside TK_NOMINAL typeargs.
-  bool child_eager = (id == TK_NOMINAL) ? false :
-    (in_eager_reify || (id == TK_ARROW) || (id == TK_UNIONTYPE) ||
-      (id == TK_ISECTTYPE));
-
-  for(ast_t* child = ast_child(node); child != NULL; child = ast_sibling(child))
-  {
-    if(open_alias_has_param_modifier(child, typeparams, typeargs, child_eager,
-      visited))
-      return true;
-  }
-
-  return false;
-}
-
-// Refuse to unfold an open TK_TYPEALIASREF when it carries an ephemerality
-// override or its body applies !, ^, a viewpoint LHS, or an eager reify
-// unfold of a blocked alias to an open type parameter: an unfold applies a
-// `^` or `!` to the type it reaches, where alias_single can elide !, and
-// viewpoint_type compacts or strips open arrow LHS viewpoints. A capability
-// override needs no refusal: it is recorded as a change on the type parameter,
-// which guards_same_typeparamref compares.
-static bool open_alias_can_unfold_visited(ast_t* alias, bool in_eager_reify,
-  const alias_visit_t* visited)
-{
-  if(!type_mentions_typeparam(alias))
-    return true;
-
-  if(ast_id(ast_childidx(alias, 3)) != TK_NONE)
-    return false;
-
-  ast_t* def = (ast_t*)ast_data(alias);
-  if((def == NULL) || alias_visit_contains(visited, def))
-    return false;
-
-  alias_visit_t frame = { def, visited };
-
-  ast_t* typeparams = ast_childidx(def, 1);
-  ast_t* provides = ast_childidx(def, 3);
-  ast_t* body = (provides != NULL) ? ast_child(provides) : NULL;
-  ast_t* typeargs = ast_childidx(alias, 1);
-
-  if(body == NULL)
-    return false;
-
-  if(ast_id(body) == TK_TYPEALIASREF)
-  {
-    ast_t* body_args = ast_childidx(body, 1);
-
-    if(open_alias_mentions_open_param(body_args, typeparams, typeargs) &&
-      (ast_id(ast_childidx(body, 3)) != TK_NONE))
-      return false;
-
-    if(open_alias_has_param_modifier(body_args, typeparams, typeargs,
-      in_eager_reify, &frame))
-      return false;
-
-    ast_t* next = reify(body, typeparams, typeargs, NULL, true);
-    if(next == NULL)
-      return false;
-
-    bool ok = (ast_id(next) == TK_TYPEALIASREF) &&
-      open_alias_can_unfold_visited(next, in_eager_reify, &frame);
-    ast_free_unattached(next);
-    return ok;
-  }
-
-  if(open_alias_has_param_modifier(body, typeparams, typeargs, in_eager_reify,
-    &frame))
-    return false;
-
-  if(ast_id(body) == TK_TYPEPARAMREF)
-  {
-    ast_t* root = typeparam_root((ast_t*)ast_data(body));
-    int idx = typeparam_root_index(typeparams, root);
-    if(idx >= 0)
-    {
-      ast_t* arg = ast_childidx(typeargs, (size_t)idx);
-      if((arg != NULL) && (ast_id(arg) == TK_TYPEALIASREF))
-        return open_alias_can_unfold_visited(arg, in_eager_reify, NULL);
-    }
-    return true;
-  }
-
-  return true;
-}
-
-static bool open_alias_can_unfold(ast_t* alias)
-{
-  return open_alias_can_unfold_visited(alias, false, NULL);
-}
-
-static bool guards_same_subtype_stripped(ast_t* a, ast_t* b, pass_opt_t* opt,
-  const guard_assume_t* assume);
-
-static void collect_compound_members(ast_t* node, token_id kind,
-  astlist_t** members, astlist_t** owned)
-{
-  if(ast_id(node) == kind)
-  {
-    for(ast_t* child = ast_child(node); child != NULL;
-      child = ast_sibling(child))
-      collect_compound_members(child, kind, members, owned);
-    return;
-  }
-
-  if((ast_id(node) == TK_TYPEALIASREF) && open_alias_can_unfold(node))
-  {
-    ast_t* unfolded = typealias_unfold(node);
-    if(unfolded != NULL)
-    {
-      if(ast_id(unfolded) == kind)
-      {
-        *owned = astlist_push(*owned, unfolded);
-        collect_compound_members(unfolded, kind, members, owned);
-        return;
-      }
-
-      ast_free_unattached(unfolded);
-    }
-  }
-
-  *members = astlist_push(*members, node);
-}
-
-static bool guards_same_compound_members(ast_t* a, ast_t* b, token_id kind,
-  pass_opt_t* opt, const guard_assume_t* assume)
-{
-  astlist_t* members_a = NULL;
-  astlist_t* members_b = NULL;
-  astlist_t* owned = NULL;
-
-  collect_compound_members(a, kind, &members_a, &owned);
-  collect_compound_members(b, kind, &members_b, &owned);
-
-  size_t nb = astlist_length(members_b);
-  bool stack_matched[32];
-  bool* matched_b = (nb <= 32) ? stack_matched :
-    (bool*)ponyint_pool_alloc_size(nb * sizeof(bool));
-  memset(matched_b, 0, nb * sizeof(bool));
-
-  bool ok = true;
-
-  for(astlist_t* pa = members_a; pa != NULL; pa = astlist_next(pa))
-  {
-    ast_t* ca = astlist_data(pa);
-    bool found = false;
-    size_t j = 0;
-
-    for(astlist_t* pb = members_b; pb != NULL; pb = astlist_next(pb), j++)
-    {
-      ast_t* cb = astlist_data(pb);
-      if(guards_same_subtype_stripped(ca, cb, opt, assume))
-      {
-        matched_b[j] = true;
-        found = true;
-        break;
-      }
-    }
-
-    if(!found)
-    {
-      ok = false;
-      break;
-    }
-  }
-
-  if(ok)
-  {
-    size_t j = 0;
-    for(astlist_t* pb = members_b; pb != NULL; pb = astlist_next(pb), j++)
-    {
-      if(matched_b[j])
-        continue;
-
-      ast_t* cb = astlist_data(pb);
-      bool found = false;
-
-      for(astlist_t* pa = members_a; pa != NULL; pa = astlist_next(pa))
-      {
-        ast_t* ca = astlist_data(pa);
-        if(guards_same_subtype_stripped(ca, cb, opt, assume))
-        {
-          found = true;
-          break;
-        }
-      }
-
-      if(!found)
-      {
-        ok = false;
-        break;
-      }
-    }
-  }
-
-  if(matched_b != stack_matched)
-    ponyint_pool_free_size(nb * sizeof(bool), matched_b);
-
-  for(astlist_t* po = owned; po != NULL; po = astlist_next(po))
-    ast_free_unattached(astlist_data(po));
-
-  astlist_free(members_a);
-  astlist_free(members_b);
-  astlist_free(owned);
-  return ok;
-}
-
-static bool guards_same_subtype_stripped(ast_t* a, ast_t* b, pass_opt_t* opt,
-  const guard_assume_t* assume)
-{
-  // Compare closed types with is_subtype_constraint rather than is_eqtype to
-  // match guard evaluation, so (I1 ref & I1 box) is not treated as equal to
-  // I1 ref.
-  if(!type_mentions_typeparam(a) && !type_mentions_typeparam(b))
-  {
-    return is_subtype_constraint(a, b, NULL, opt) &&
-      is_subtype_constraint(b, a, NULL, opt);
-  }
-
-  // Open recursive generic aliases can re-enter through TK_NOMINAL typeargs,
-  // so bound drifting same-def chains conservatively with false.
-  if((ast_id(a) == TK_TYPEALIASREF) || (ast_id(b) == TK_TYPEALIASREF))
-  {
-    if((ast_id(a) == TK_TYPEALIASREF) && (ast_id(b) == TK_TYPEALIASREF) &&
-      guard_assume_ast_equal(a, b))
-      return true;
-
-    const size_t GUARD_SAME_DEF_LIMIT = 4;
-    void* def_a = (ast_id(a) == TK_TYPEALIASREF) ? ast_data(a) : NULL;
-    void* def_b = (ast_id(b) == TK_TYPEALIASREF) ? ast_data(b) : NULL;
-    size_t same_def = 0;
-
-    for(const guard_assume_t* e = assume; e != NULL; e = e->prev)
-    {
-      if((guard_assume_ast_equal(a, e->a) && guard_assume_ast_equal(b, e->b)) ||
-        (guard_assume_ast_equal(a, e->b) && guard_assume_ast_equal(b, e->a)))
-        return true;
-
-      void* e_def_a = (ast_id(e->a) == TK_TYPEALIASREF) ? ast_data(e->a) : NULL;
-      void* e_def_b = (ast_id(e->b) == TK_TYPEALIASREF) ? ast_data(e->b) : NULL;
-      if(((e_def_a == def_a) && (e_def_b == def_b)) ||
-        ((e_def_a == def_b) && (e_def_b == def_a)))
-        same_def++;
-    }
-
-    if(same_def >= GUARD_SAME_DEF_LIMIT)
-      return false;
-
-    guard_assume_t frame = { a, b, assume };
-
-    if((ast_id(a) == TK_TYPEALIASREF) && open_alias_can_unfold(a))
-    {
-      ast_t* unfolded = typealias_unfold(a);
-      if(unfolded == NULL)
-        return false;
-
-      bool ok = guards_same_subtype_stripped(unfolded, b, opt, &frame);
-      ast_free_unattached(unfolded);
-      return ok;
-    }
-
-    if((ast_id(b) == TK_TYPEALIASREF) && open_alias_can_unfold(b))
-    {
-      ast_t* unfolded = typealias_unfold(b);
-      if(unfolded == NULL)
-        return false;
-
-      bool ok = guards_same_subtype_stripped(a, unfolded, opt, &frame);
-      ast_free_unattached(unfolded);
-      return ok;
-    }
-
-    return false;
-  }
-
-  // Compare open types structurally instead of calling is_subtype_constraint
-  // so distinct final-constrained type parameters, nested alias overrides vs
-  // A!, and open viewpoints are not conflated.
-  if(ast_id(a) != ast_id(b))
-    return false;
-
-  switch(ast_id(a))
-  {
-    case TK_TYPEPARAMREF:
-      return guards_same_typeparamref(a, b);
-
-    case TK_TUPLETYPE:
-    {
-      if(ast_childcount(a) != ast_childcount(b))
-        return false;
-
-      ast_t* ca = ast_child(a);
-      ast_t* cb = ast_child(b);
-      while(ca != NULL)
-      {
-        if(!guards_same_subtype_stripped(ca, cb, opt, assume))
-          return false;
-
-        ca = ast_sibling(ca);
-        cb = ast_sibling(cb);
-      }
-      return true;
-    }
-
-    case TK_NOMINAL:
-    {
-      if((ast_data(a) == NULL) || (ast_data(a) != ast_data(b)))
-        return false;
-
-      token_id cap_a = type_cap(a);
-      token_id eph_a = type_eph(a);
-      token_id cap_b = type_cap(b);
-      token_id eph_b = type_eph(b);
-
-      if(!is_cap_sub_cap_constraint(cap_a, eph_a, cap_b, eph_b) ||
-        !is_cap_sub_cap_constraint(cap_b, eph_b, cap_a, eph_a))
-        return false;
-
-      ast_t* ta_a = ast_childidx(a, 2);
-      ast_t* ta_b = ast_childidx(b, 2);
-      if(ast_childcount(ta_a) != ast_childcount(ta_b))
-        return false;
-
-      ast_t* arg_a = ast_child(ta_a);
-      ast_t* arg_b = ast_child(ta_b);
-      while(arg_a != NULL)
-      {
-        if(!guards_same_subtype_stripped(arg_a, arg_b, opt, assume))
-          return false;
-
-        arg_a = ast_sibling(arg_a);
-        arg_b = ast_sibling(arg_b);
-      }
-      return true;
-    }
-
-    case TK_UNIONTYPE:
-    case TK_ISECTTYPE:
-      return guards_same_compound_members(a, b, ast_id(a), opt, assume);
-
-    case TK_ARROW:
-    {
-      if(ast_checkflag(a, AST_FLAG_ARROW_EPH_VAL) !=
-        ast_checkflag(b, AST_FLAG_ARROW_EPH_VAL))
-        return false;
-
-      AST_GET_CHILDREN(a, left_a, right_a);
-      AST_GET_CHILDREN(b, left_b, right_b);
-
-      bool left_same =
-        (is_arrow_left_token(ast_id(left_a)) ||
-         is_arrow_left_token(ast_id(left_b))) ?
-        (ast_id(left_a) == ast_id(left_b)) :
-        guards_same_subtype_stripped(left_a, left_b, opt, assume);
-
-      return left_same &&
-        guards_same_subtype_stripped(right_a, right_b, opt, assume);
-    }
-
-    default:
-      return false;
-  }
-}
-
 static bool guards_same_subtype(ast_t* a, ast_t* b, pass_opt_t* opt)
 {
   ast_t* a_copy = ast_dup(a);
@@ -1511,7 +882,8 @@ static bool guards_same_subtype(ast_t* a, ast_t* b, pass_opt_t* opt)
   typeparam_strip_guard_narrowings(a_copy);
   typeparam_strip_guard_narrowings(b_copy);
 
-  bool same = guards_same_subtype_stripped(a_copy, b_copy, opt, NULL);
+  bool same = guard_subjects_match(a_copy, NULL, b_copy, NULL, opt) ==
+    GUARD_REL_YES;
 
   ast_free_unattached(a_copy);
   ast_free_unattached(b_copy);
@@ -1878,19 +1250,47 @@ bool verify_methodgroup(pass_opt_t* opt, ast_t* ast)
     while(later != NULL)
     {
       ast_t* l_guard = ast_childidx(later, 5);
+      ast_t* entity = opt->check.frame->type;
+      bool e_local = program_is_local_method(entity, earlier);
+      bool l_local = program_is_local_method(entity, later);
 
-      // Specializations that only shadow one another once a type inherits
-      // them are checked only by the providing trait's check.
-      if(guard_shadows(e_guard, l_guard, opt) &&
-        !(method_written_in_trait(opt->check.frame->type, earlier) &&
-          method_written_in_trait(opt->check.frame->type, later)))
+      if(e_local && l_local)
       {
-        ast_error(opt->check.errors, l_guard,
-          "specialization is unreachable because a previous guard "
-          "matches all the same types");
-        ast_error_continue(opt->check.errors, e_guard,
-          "this guard shadows the unreachable specialization");
-        return false;
+        if(guard_shadows(e_guard, l_guard, opt))
+        {
+          ast_error(opt->check.errors, l_guard,
+            "specialization is unreachable because a previous guard "
+            "matches all the same types");
+          ast_error_continue(opt->check.errors, e_guard,
+            "this guard shadows the unreachable specialization");
+          return false;
+        }
+      }
+      else if(e_local != l_local)
+      {
+        guard_rel_t rel = guard_shadows_3val(e_guard, earlier,
+          ast_childidx(earlier, 2), l_guard, later, ast_childidx(later, 2),
+          opt);
+
+        if(rel == GUARD_REL_YES)
+        {
+          ast_error(opt->check.errors, l_guard,
+            "specialization is unreachable because a previous guard "
+            "matches all the same types");
+          ast_error_continue(opt->check.errors, e_guard,
+            "this guard shadows the unreachable specialization");
+          return false;
+        }
+
+        if(rel == GUARD_REL_INDETERMINATE)
+        {
+          ast_error(opt->check.errors, l_guard,
+            "cannot decide whether a previous guard shadows this "
+            "specialization");
+          ast_error_continue(opt->check.errors, e_guard,
+            "this earlier guard could not be compared");
+          return false;
+        }
       }
 
       later = ast_sibling(later);

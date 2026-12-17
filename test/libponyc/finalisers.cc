@@ -416,3 +416,63 @@ TEST_F(FinalisersTest, FinalCannotCallUndecidedSpecializationThatSends)
 
   TEST_ERRORS_1(src, "_final cannot create actors or send messages");
 }
+
+TEST_F(FinalisersTest, InheritedIftypeFalseFinalSpecializationNotRejected)
+{
+  // See ponylang/ponyc#7836. C3 inherits T3[U16], so `A <: U8` evaluates to
+  // false and is dropped before PASS_FINAL; only the safe default remains.
+  const char* src =
+    "actor Sink\n"
+    "  be ping() => None\n"
+
+    "trait T3[A: Any val]\n"
+    "  fun _final() => None\n"
+    "  fun _final() iftype A <: U8 => Sink.ping()\n"
+
+    "class C3 is T3[U16]\n";
+
+  TEST_COMPILE(src);
+}
+
+TEST_F(FinalisersTest,
+  InheritedIftypeTrueFinalSpecializationReplacesSendingDefault)
+{
+  const char* good_src =
+    "actor Sink\n"
+    "  be ping() => None\n"
+
+    "trait T[A: Any val]\n"
+    "  fun _final() => Sink.ping()\n"
+    "  fun _final() iftype A <: U8 => None\n"
+
+    "class CGood is T[U8]\n";
+
+  TEST_COMPILE(good_src);
+
+  const char* bad_src =
+    "actor Sink\n"
+    "  be ping() => None\n"
+
+    "trait T[A: Any val]\n"
+    "  fun _final() => Sink.ping()\n"
+    "  fun _final() iftype A <: U8 => None\n"
+
+    "class CBad is T[U16]\n";
+
+  TEST_ERRORS_1(bad_src, "_final cannot create actors or send messages");
+}
+
+TEST_F(FinalisersTest, InheritedIftypeTrueFinalSpecializationThatSendsRejected)
+{
+  const char* src =
+    "actor Sink\n"
+    "  be ping() => None\n"
+
+    "trait T3[A: Any val]\n"
+    "  fun _final() => None\n"
+    "  fun _final() iftype A <: U8 => Sink.ping()\n"
+
+    "class C is T3[U8]\n";
+
+  TEST_ERRORS_1(src, "_final cannot create actors or send messages");
+}

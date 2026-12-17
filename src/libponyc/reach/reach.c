@@ -1031,7 +1031,16 @@ static bool has_all_method_names(ast_t* sub_def, ast_t* super_def)
     ast_t* m = member;
 
     if(ast_id(m) == TK_METHODGROUP)
+    {
       m = ast_child(m);
+    }
+    else if(ast_id(ast_childidx(m, 5)) != TK_NONE)
+    {
+      // A standalone guarded method may simplify away under super's type
+      // arguments, so it is not guaranteed to be required.
+      member = ast_sibling(member);
+      continue;
+    }
 
     ast_t* id = ast_childidx(m, 1);
 
@@ -1064,15 +1073,18 @@ static void add_subtype_edge(reach_t* r, reach_type_t* abstract,
     add_internal(r, abstract, "__digestof", opt);
 }
 
-// A pair whose check the recursion-divergence guard stopped goes on
-// r->stopped for reach_finish to try again. A struct is never a subtype of an
-// abstract type, even one it lists after `is`, so its pairs don't.
+// A pair whose check stopped solely due to the recursion-divergence guard
+// (never a non-monotone boundary or indeterminate iftype guard) goes on
+// r->stopped for reach_finish to retry via provides-list transitivity. A
+// struct is never a subtype of an abstract type, even one it lists after `is`,
+// so its pairs don't.
 static void check_subtype_edge(reach_t* r, reach_type_t* abstract,
   reach_type_t* concrete, pass_opt_t* opt)
 {
   bool stopped = false;
 
-  if(is_subtype_noting_guard(concrete->ast, abstract->ast, &stopped, opt))
+  if(is_subtype_noting_expansive_guard(concrete->ast, abstract->ast, &stopped,
+    opt))
   {
     add_subtype_edge(r, abstract, concrete, opt);
     return;

@@ -6422,6 +6422,10 @@ TEST_F(CapSafetyTest, EphemeralFlaggedArrowMethodGuardValid)
 
 TEST_F(CapSafetyTest, EphemeralFlaggedArrowMethodGuardMismatchRejected)
 {
+  // With an open guard subject `X`, `T^->(String ref, String ref)` (flagged
+  // with AST_FLAG_ARROW_EPH_VAL -> `(String val, String val)`) and
+  // `(T^->String ref, T^->String ref)` (`(String iso^, String iso^)`) produce
+  // distinct undecided guards, so `g` cannot satisfy `x`.
   const char* src =
     "class Holder\n"
     "  var pair: (String ref, String ref)\n"
@@ -6434,14 +6438,11 @@ TEST_F(CapSafetyTest, EphemeralFlaggedArrowMethodGuardMismatchRejected)
     "  fun f(): U8 => 0\n"
     "  fun f(): U8 iftype X <: Box[A] ref => 1\n"
     "primitive Helper\n"
-    "  fun bad[T: Holder #any]() =>\n"
+    "  fun bad[T: Holder #any, X]() =>\n"
     "    iftype T <: Holder iso then\n"
-    "      let g: Guarded[Box[(String val, String val)] ref,\n"
-    "        T^->(String ref, String ref)] =\n"
-    "        Impl[Box[(String val, String val)] ref,\n"
-    "          T^->(String ref, String ref)]\n"
-    "      let x: Guarded[Box[(String val, String val)] ref,\n"
-    "        (T^->String ref, T^->String ref)] = g\n"
+    "      let g: Guarded[X, T^->(String ref, String ref)] =\n"
+    "        Impl[X, T^->(String ref, String ref)]\n"
+    "      let x: Guarded[X, (T^->String ref, T^->String ref)] = g\n"
     "    end\n";
 
   const char* errs[] = {"right side must be a subtype of left side", NULL};

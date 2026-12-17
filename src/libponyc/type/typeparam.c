@@ -465,6 +465,60 @@ static token_id cap_from_constraint_walk(ast_t* type, alias_memo_t* memo)
       return result;
     }
 
+    case TK_ARROW:
+    {
+      // Reifying a generic constraint such as `fun f[A: X, B: A]()` with
+      // `X = this->String ref` produces a TK_ARROW constraint.
+      AST_GET_CHILDREN(type, left, right);
+      token_id lcap;
+
+      switch(ast_id(left))
+      {
+        case TK_THISTYPE:
+          lcap = TK_CAP_READ;
+          break;
+
+        case TK_ISO:
+        case TK_TRN:
+        case TK_REF:
+        case TK_VAL:
+        case TK_BOX:
+        case TK_TAG:
+        case TK_CAP_READ:
+        case TK_CAP_SEND:
+        case TK_CAP_SHARE:
+        case TK_CAP_ALIAS:
+        case TK_CAP_ANY:
+          lcap = ast_id(left);
+          break;
+
+        default:
+          lcap = cap_from_constraint_walk(left, memo);
+          break;
+      }
+
+      token_id rcap = cap_from_constraint_walk(right, memo);
+      token_id l_members[6];
+      token_id r_members[6];
+      int l_count = cap_set_members(lcap, l_members);
+      int r_count = cap_set_members(rcap, r_members);
+      token_id result = TK_NONE;
+
+      for(int i = 0; i < l_count; i++)
+      {
+        for(int j = 0; j < r_count; j++)
+        {
+          token_id c = r_members[j];
+          token_id e = TK_NONE;
+
+          if(cap_view_upper(l_members[i], TK_NONE, &c, &e))
+            result = (result == TK_NONE) ? c : cap_union_constraint(result, c);
+        }
+      }
+
+      return (result != TK_NONE) ? result : TK_CAP_ANY;
+    }
+
     case TK_TUPLETYPE:
       // Tuples can't be used as constraints. Return a placeholder cap and let
       // the constraint_contains check in the flatten pass report the error.
@@ -473,7 +527,6 @@ static token_id cap_from_constraint_walk(ast_t* type, alias_memo_t* memo)
     default: {}
   }
 
-  // Tuples and arrows can't be used as constraints.
   pony_assert(0);
   return TK_NONE;
 }
@@ -698,6 +751,165 @@ static bool apply_cap_to_single(ast_t* type, token_id tcap, token_id teph)
   return true;
 }
 
+static token_id arrow_left_cap(ast_t* left, alias_memo_t* memo)
+{
+  switch(ast_id(left))
+  {
+    case TK_THISTYPE:
+      return TK_CAP_READ;
+
+    case TK_ISO:
+    case TK_TRN:
+    case TK_REF:
+    case TK_VAL:
+    case TK_BOX:
+    case TK_TAG:
+    case TK_CAP_READ:
+    case TK_CAP_SEND:
+    case TK_CAP_SHARE:
+    case TK_CAP_ALIAS:
+    case TK_CAP_ANY:
+      return ast_id(left);
+
+    default:
+      return cap_from_constraint_walk(left, memo);
+  }
+}
+
+static bool arrow_matches_tcap(ast_t* arrow, token_id tcap)
+{
+  if(tcap == TK_CAP_ANY)
+    return true;
+
+  AST_GET_CHILDREN(arrow, left, right);
+  alias_memo_t* memo = alias_memo_create();
+  token_id lcap = arrow_left_cap(left, memo);
+  token_id rcap = cap_from_constraint_walk(right, memo);
+  alias_memo_free(memo);
+
+  token_id l_members[6];
+  token_id r_members[6];
+  token_id t_members[6];
+  int l_count = cap_set_members(lcap, l_members);
+  int r_count = cap_set_members(rcap, r_members);
+  int t_count = cap_set_members(tcap, t_members);
+
+  for(int i = 0; i < l_count; i++)
+  {
+    for(int j = 0; j < r_count; j++)
+    {
+      token_id c = r_members[j];
+      token_id e = TK_NONE;
+
+      if(!cap_view_upper(l_members[i], TK_NONE, &c, &e))
+        continue;
+
+      for(int k = 0; k < t_count; k++)
+      {
+        if(t_members[k] == c)
+          return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+static bool apply_eph_only(ast_t* type, token_id teph)
+{
+  if((type == NULL) || (teph == TK_NONE))
+    return true;
+
+  switch(ast_id(type))
+  {
+    case TK_UNIONTYPE:
+    case TK_ISECTTYPE:
+      for(ast_t* c = ast_child(type); c != NULL; c = ast_sibling(c))
+      {
+        if(!apply_eph_only(c, teph))
+          return false;
+      }
+      return true;
+
+    case TK_ARROW:
+    {
+      AST_GET_CHILDREN(type, left, right);
+      alias_memo_t* memo = alias_memo_create();
+      token_id lcap = arrow_left_cap(left, memo);
+      token_id rcap = cap_from_constraint_walk(right, memo);
+      alias_memo_free(memo);
+
+      token_id l_members[6];
+      token_id r_members[6];
+      int l_count = cap_set_members(lcap, l_members);
+      int r_count = cap_set_members(rcap, r_members);
+
+      bool r_has_iso = false;
+      bool r_has_trn = false;
+
+      for(int j = 0; j < r_count; j++)
+      {
+        if(r_members[j] == TK_ISO)
+          r_has_iso = true;
+        else if(r_members[j] == TK_TRN)
+          r_has_trn = true;
+      }
+
+      if(!r_has_iso && !r_has_trn)
+        return true;
+
+      if(teph == TK_ALIASED)
+      {
+        bool l_has_self_alias = false;
+        bool l_has_mutable = false;
+
+        for(int i = 0; i < l_count; i++)
+        {
+          if((l_members[i] == TK_VAL) || (l_members[i] == TK_BOX) ||
+            (l_members[i] == TK_TAG))
+            l_has_self_alias = true;
+          else
+            l_has_mutable = true;
+        }
+
+        // Self-aliasing viewpoints (val, box, tag) make the whole arrow
+        // self-aliasing, so alias(K->A) == K->A (see alias.c).
+        if(!l_has_mutable)
+          return true;
+
+        // Mixed viewpoints (e.g., this->String iso) cannot push `!` into the
+        // RHS without turning (val->iso)! = val into val->(iso!) = tag.
+        if(l_has_self_alias)
+          return false;
+      }
+      else if(teph == TK_EPHEMERAL)
+      {
+        bool l_has_iso = false;
+
+        for(int i = 0; i < l_count; i++)
+        {
+          if(l_members[i] == TK_ISO)
+            l_has_iso = true;
+        }
+
+        // (iso->trn)^ == tag, whereas iso->(trn^) == val.
+        if(l_has_iso && r_has_trn)
+          return false;
+      }
+
+      return apply_eph_only(right, teph);
+    }
+
+    case TK_NOMINAL:
+    case TK_TYPEPARAMREF:
+      combine_member_eph(type, teph);
+      return true;
+
+    default:
+      return true;
+  }
+}
+
 static bool apply_cap(ast_t* type, token_id tcap, token_id teph)
 {
   switch(ast_id(type))
@@ -736,6 +948,12 @@ static bool apply_cap(ast_t* type, token_id tcap, token_id teph)
       return ok;
     }
 
+    case TK_ARROW:
+      if(!arrow_matches_tcap(type, tcap))
+        return false;
+
+      return apply_eph_only(type, teph);
+
     case TK_TUPLETYPE:
       // Tuples can't be used as constraints. Return false and let the
       // constraint_contains check in the flatten pass report the error.
@@ -770,7 +988,10 @@ static ast_t* typeparam_constraint_with_eph(ast_t* typeparamref,
   ast_t* def = (ast_t*)ast_data(typeparamref);
   ast_t* constraint = ast_childidx(def, 1);
   token_id accumulated_eph = TK_NONE;
-  astlist_t* def_list = astlist_push(NULL, def);
+  // Track roots so a root typeparam's self-constraint (which scope_iftype_guard
+  // can bind to a narrowed TK_TYPEPARAM of the same root) still terminates as
+  // unconstrained rather than inheriting the guard's narrowed constraint.
+  astlist_t* def_list = astlist_push(NULL, typeparam_root(def));
 
   // A constraint that is a type parameter with recorded changes came from a
   // type argument. Its bounds come from its own changes, so the walk stops
@@ -779,8 +1000,9 @@ static ast_t* typeparam_constraint_with_eph(ast_t* typeparamref,
     cap_series_empty(constraint))
   {
     ast_t* constraint_def = (ast_t*)ast_data(constraint);
+    ast_t* constraint_root = typeparam_root(constraint_def);
 
-    if(astlist_find(def_list, constraint_def))
+    if(astlist_find(def_list, constraint_root))
     {
       constraint = NULL;
       break;
@@ -791,7 +1013,7 @@ static ast_t* typeparam_constraint_with_eph(ast_t* typeparamref,
     ast_t* c_eph = ast_childidx(constraint, 2);
     accumulated_eph = combine_ephemerals(accumulated_eph, ast_id(c_eph));
 
-    def_list = astlist_push(def_list, constraint_def);
+    def_list = astlist_push(def_list, constraint_root);
     constraint = ast_childidx(constraint_def, 1);
   }
 

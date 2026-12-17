@@ -8324,8 +8324,11 @@ TEST_F(VerifyTest, MethodGroupGuardSubjectTypeAliasToTypeParamShadowed)
 }
 
 TEST_F(VerifyTest,
-  MethodGroupGuardSubjectInheritedAliasShadowsLocalTypeParam)
+  MethodGroupGuardSubjectShadowedInheritedSpecDroppedBeforeLocalTypeParam)
 {
+  // T1[Id[A], A] simplifies away its shadowed `Q <: U32 val` specialization
+  // (shadowed by `Id[A] <: Any val`), so T2 does not inherit `Q <: U32 val`
+  // and its local `A <: U32 val` precedes `Id[A] <: Any val` (reachable).
   const char* src =
     "type Id[X] is X\n"
 
@@ -8335,6 +8338,30 @@ TEST_F(VerifyTest,
     "  fun foo(): U32 iftype Q <: U32 val\n"
 
     "trait T2[A] is T1[Id[A], A]\n"
+    "  fun foo(): U32 iftype A <: U32 val\n";
+
+  TEST_COMPILE(src);
+}
+
+TEST_F(VerifyTest,
+  MethodGroupGuardSubjectInheritedAliasFromSiblingTraitShadowsLocalTypeParam)
+{
+  // When two separate provided traits supply `P <: Any val` and `Q <: U32 val`,
+  // neither trait drops its own specialization, so T2's local `A <: U32 val`
+  // replaces T3's specialization behind T1's `Id[A] <: Any val` and is
+  // rejected as shadowed.
+  const char* src =
+    "type Id[X] is X\n"
+
+    "trait T1[P]\n"
+    "  fun foo(): U32\n"
+    "  fun foo(): U32 iftype P <: Any val\n"
+
+    "trait T3[Q]\n"
+    "  fun foo(): U32\n"
+    "  fun foo(): U32 iftype Q <: U32 val\n"
+
+    "trait T2[A] is (T1[Id[A]] & T3[A])\n"
     "  fun foo(): U32 iftype A <: U32 val\n";
 
   TEST_ERRORS_1(src,
